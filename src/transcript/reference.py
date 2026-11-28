@@ -15,6 +15,7 @@ keywords or labels: they may contain names of real people.
 import collections
 import datetime
 import functools
+import itertools
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,9 +35,10 @@ from transcript.manifest import Manifest, Segment
 from transcript.session import SessionKey, SessionPaths, reference_raw_name
 from transcript.timecode import seconds_to_ms
 
-REFERENCE_FORMAT_VERSION = 3
-# 1 has no snapshot id; 1 and 2 have no cut at speaker changes (TOOL-96)
-READABLE_FORMAT_VERSIONS = (1, 2, REFERENCE_FORMAT_VERSION)
+REFERENCE_FORMAT_VERSION = 4
+# 1 has no snapshot id; 1 and 2 have no cut at speaker changes (TOOL-96);
+# 1 to 3 have no speech ranges of the diarization (TOOL-116)
+READABLE_FORMAT_VERSIONS = (1, 2, 3, REFERENCE_FORMAT_VERSION)
 STATUSES = ("transcribed", "failed")
 # Names from `asr.backend.FEATURES` as `Capabilities.to_dict` stores them.
 TIME_CAPABILITIES = ("word_timestamps", "segment_timestamps")
@@ -231,6 +233,19 @@ class Overlap:
 
 
 @dataclass(frozen=True)
+class Speech:
+    """A range in which the diarization heard anyone speak, without a label."""
+
+    start_ms: int
+    end_ms: int
+
+    def __post_init__(self) -> None:
+        check_span(self.start_ms, self.end_ms, "speech time")
+        if self.end_ms == self.start_ms:
+            raise ValueError("speech range is empty")
+
+
+@dataclass(frozen=True)
 class Diarization:
     """Who-spoke-when metadata, kept apart from the ASR metadata (TOOL-76)."""
 
@@ -244,6 +259,8 @@ class Diarization:
     # shortest run of one label that cuts a passage (TOOL-96); None: not cut
     min_turn_ms: int | None = None
     max_speakers: int | None = None  # upper bound given, e.g. from attendance
+    # where anyone speaks, sorted and apart (TOOL-116); None: not recorded
+    speech: tuple[Speech, ...] | None = None
 
     def __post_init__(self) -> None:
         if len(set(self.labels)) != len(self.labels):
@@ -251,6 +268,9 @@ class Diarization:
         check_speaker_hints(self.num_speakers, self.max_speakers)
         if self.min_turn_ms is not None and self.min_turn_ms < 0:
             raise ValueError("min_turn_ms must not be negative")
+        for earlier, later in itertools.pairwise(self.speech or ()):
+            if later.start_ms <= earlier.end_ms:
+                raise ValueError("speech ranges touch or are out of order")
 
 
 @dataclass(frozen=True)
@@ -563,6 +583,14 @@ def to_json(reference: ReferenceTranscript) -> dict[str, Any]:
                     for overlap in diarization.overlaps
                 ],
                 "min_turn_ms": diarization.min_turn_ms,
+                "speech": (
+                    None
+                    if diarization.speech is None
+                    else [
+                        {"start_ms": speech.start_ms, "end_ms": speech.end_ms}
+                        for speech in diarization.speech
+                    ]
+                ),
             }
         ),
         "raw_file": reference.raw_file,
@@ -662,6 +690,8 @@ def _renumbered(processing: dict[str, Any], path: Path) -> Renumbering | None:
 
 
 def _diarization(data: dict[str, Any], path: Path) -> Diarization:
+    # absent before format 4: where anyone speaks is not recorded
+    speech = _optional(data, "speech", list, path)
     return Diarization(
         backend_id=_field(data, "backend_id", str, path),
         model=_field(data, "model", str, path),
@@ -679,6 +709,17 @@ def _diarization(data: dict[str, Any], path: Path) -> Diarization:
         ),
         # absent before format 3: the passages were not cut
         min_turn_ms=_optional(data, "min_turn_ms", int, path),
+        speech=(
+            None
+            if speech is None
+            else tuple(
+                Speech(
+                    start_ms=_field(entry, "start_ms", int, path),
+                    end_ms=_field(entry, "end_ms", int, path),
+                )
+                for entry in speech
+            )
+        ),
     )
 
 

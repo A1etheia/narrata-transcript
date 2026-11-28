@@ -25,6 +25,7 @@ from transcript.reference import (
     Passage,
     Processing,
     SegmentRef,
+    Speech,
     Word,
     write_reference,
 )
@@ -34,6 +35,7 @@ from transcript.uncertainty import assess_session
 
 def diarization(
     min_turn_ms: int | None = Config.diarization_min_turn_ms,
+    speech: tuple[Speech, ...] | None = (Speech(0, 900),),
 ) -> Diarization:
     """What `diarize` stores, cut with `min_turn_ms`."""
     return Diarization(
@@ -41,6 +43,7 @@ def diarization(
         model="fake",
         labels=("SPEAKER_00",),
         min_turn_ms=min_turn_ms,
+        speech=speech,
     )
 
 
@@ -301,6 +304,15 @@ class TranscribeTest(StatusTestCase):
 
                 self.assertEqual(state, "stale")
                 self.assertIn("cut outdated: 1", detail)
+
+    def test_a_diarization_without_speech_ranges_is_stale(self) -> None:
+        self.prepared()
+        self.reference(diarization=diarization(speech=None))  # before TOOL-116
+
+        state, detail = self.statuses()["transcribe"]
+
+        self.assertEqual(state, "stale")
+        self.assertIn("speech ranges missing: 1", detail)
 
     def test_a_missing_segment_among_transcribed_ones_is_partial(self) -> None:
         self.prepared(recordings=2)

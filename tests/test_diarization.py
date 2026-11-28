@@ -22,11 +22,13 @@ from transcript.diarization import (
     diarize_session,
     load_run,
     overlaps,
+    speech_ranges,
     to_json,
     write_run,
 )
 from transcript.hints import SegmentHints, write_hints
 from transcript.reference import (
+    REFERENCE_FORMAT_VERSION,
     Diarization,
     Failure,
     Moved,
@@ -34,6 +36,7 @@ from transcript.reference import (
     Passage,
     ReferenceTranscript,
     Renumbering,
+    Speech,
     Word,
     load_reference,
     update_reference,
@@ -201,6 +204,7 @@ class AssignSpeakersTest(unittest.TestCase):
                 num_speakers=3,
                 labels=("SPEAKER_00", "SPEAKER_01", "SPEAKER_02"),
                 overlaps=(Overlap(900, 1100),),
+                speech=(Speech(0, 2000), Speech(2500, 2600)),
             ),
         )
 
@@ -398,6 +402,27 @@ class OverlapsTest(unittest.TestCase):
                 ]
                 self.assertEqual(
                     overlaps(turns), tuple(Overlap(s, e) for s, e in expected)
+                )
+
+
+class SpeechRangesTest(unittest.TestCase):
+    def test_turns_are_joined_where_they_overlap_or_touch(self) -> None:
+        cases = (
+            ((), ()),
+            (((0, 1000), (1000, 2000)), ((0, 2000),)),  # touching is one range
+            (((0, 1000), (500, 1500)), ((0, 1500),)),
+            (((0, 3000), (500, 1000)), ((0, 3000),)),  # one inside the other
+            (((2000, 3000), (0, 1000)), ((0, 1000), (2000, 3000))),  # sorted
+            (((0, 1000), (1001, 1500)), ((0, 1000), (1001, 1500))),
+            (((0, 1000), (500, 500)), ((0, 1000),)),  # empty turn
+        )
+        for spans, expected in cases:
+            with self.subTest(spans=spans):
+                turns = [
+                    Turn(start, end, f"S{i}") for i, (start, end) in enumerate(spans)
+                ]
+                self.assertEqual(
+                    speech_ranges(turns), tuple(Speech(s, e) for s, e in expected)
                 )
 
 
@@ -660,6 +685,21 @@ class DiarizeSessionTest(unittest.TestCase):
             words_of(load_reference(self.paths, 1)), ["SPEAKER_00", None, "SPEAKER_01"]
         )
 
+    def test_a_reference_without_speech_ranges_gets_them_without_loading(self) -> None:
+        self.diarize(FakeDiarizer())
+        made = load_reference(self.paths, 1)
+        older = dataclasses.replace(made.diarization, speech=None)  # as in format 3
+        update_reference(self.paths, dataclasses.replace(made, diarization=older))
+        again = FakeDiarizer()
+
+        summaries = self.diarize(again)
+
+        self.assertEqual(summaries[0].outcome, "reused")
+        self.assertEqual((again.load_calls, again.diarized), (0, []))
+        stored = load_reference(self.paths, 1)
+        self.assertEqual(stored, made)  # passages and processed_at as before
+        self.assertTrue(stored.diarization.speech)
+
     def test_changed_inputs_or_force_diarize_again(self) -> None:
         newer = dataclasses.replace(INFO, model_version="rev-2")
         for name, diarizer, options, new_audio in (
@@ -762,7 +802,9 @@ class DiarizeSessionTest(unittest.TestCase):
         )
         self.assertNotIn(SECRET, repr(summary))
 
-    def test_a_format_2_transcript_is_read_and_written_as_format_3(self) -> None:
+    def test_a_format_2_transcript_is_read_and_written_in_the_current_format(
+        self,
+    ) -> None:
         self.splittable()
         path = self.paths.reference(1)
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -775,9 +817,10 @@ class DiarizeSessionTest(unittest.TestCase):
         self.diarize(FakeDiarizer(), min_turn_ms=0)
 
         written = json.loads(path.read_text(encoding="utf-8"))
-        self.assertEqual(written["format_version"], 3)
+        self.assertEqual(written["format_version"], REFERENCE_FORMAT_VERSION)
         self.assertEqual([p["asr_passage"] for p in written["passages"]], [1, 1])
         self.assertEqual(written["diarization"]["min_turn_ms"], 0)
+        self.assertTrue(written["diarization"]["speech"])
 
     def transcribe_segment_3(self) -> None:
         segment = dataclasses.replace(self.transcribed.segment, index=3)

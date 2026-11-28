@@ -54,6 +54,7 @@ from transcript.reference import (
     Passage,
     ReferenceTranscript,
     Renumbering,
+    Speech,
     Word,
     check_span,
     check_speaker_hints,
@@ -370,6 +371,7 @@ def assign_speakers(
             labels=run.labels,
             overlaps=overlaps(run.turns),
             min_turn_ms=min_turn_ms,
+            speech=speech_ranges(run.turns),
         ),
     )
 
@@ -406,6 +408,19 @@ def overlaps(turns: Iterable[Turn]) -> tuple[Overlap, ...]:
             ranges.append(Overlap(start_ms=start, end_ms=moment))
         active += step
     return tuple(ranges)
+
+
+def speech_ranges(turns: Iterable[Turn]) -> tuple[Speech, ...]:
+    """Where anyone speaks: the turns joined, touching ones into one range."""
+    merged: list[list[int]] = []
+    for turn in sorted(turns, key=lambda t: (t.start_ms, t.end_ms)):
+        if turn.end_ms == turn.start_ms:
+            continue
+        if merged and turn.start_ms <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], turn.end_ms)
+        else:
+            merged.append([turn.start_ms, turn.end_ms])
+    return tuple(Speech(start, end) for start, end in merged)
 
 
 def _start(turn: Turn) -> int:

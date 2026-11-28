@@ -8,7 +8,7 @@ Pro Segment gibt es zwei Dateien unter `work/<gruppe>/<ordinal>/asr/`:
 
 | Datei | Inhalt |
 | --- | --- |
-| `segment-NN.json` | Normalform, `format_version: 3` |
+| `segment-NN.json` | Normalform, `format_version: 4` |
 | `segment-NN.raw.json` | `{"backend_id": …, "raw": …}`: die Antwort des Backends, unverändert |
 
 `NN` ist der Segmentindex aus dem Manifest, wie bei `audio/segment-NN.wav`. Geschrieben wird zuerst die Rohform, dann die Normalform, beide atomar. Erst die Normalform markiert ein Segment als fertig. Bricht ein Lauf dazwischen ab, liegt höchstens eine Rohdatei ohne Normalform da, und das Segment gilt als nicht transkribiert.
@@ -29,7 +29,7 @@ Schlägt ein Segment fehl, hält `failed_reference(error, backend, manifest, seg
 
 | Feld | Pflicht | Inhalt |
 | --- | --- | --- |
-| `format_version` | ja | `3` (gelesen werden `1` bis `3`) |
+| `format_version` | ja | `4` (gelesen werden `1` bis `4`) |
 | `session` | ja | `group`, `ordinal`; muss zum Pfad passen |
 | `play_session_id` | ja | aus dem Manifest |
 | `segment` | ja | `index`, `file` (WAV-Name), `source_sha256` der Originalaufnahme |
@@ -94,11 +94,11 @@ Sprecher kommen aus einer separaten Diarisierung mit pyannote (TOOL-76, Grundlag
 - **Labels sind generisch** (`SPEAKER_00`), nie Namen. Die Zuordnung zu Personen steht getrennt in `work/<gruppe>/<ordinal>/speakers/assignment.json` (TOOL-68, README „Sprecherzuordnung“) und kommt nie in diese Datei.
 - **Labels gelten pro Segment.** Jede Aufnahme wird für sich diarisiert; `SPEAKER_00` in zwei Segmenten ist nicht automatisch dieselbe Person.
 - **Rohform getrennt:** Die Turns des Modells liegen unverändert unter `work/<gruppe>/<ordinal>/diarization/segment-NN.json` (`format_version: 1`): `backend_id`, `model`, `model_version`, `runtime_version`, `settings`, `num_speakers`, `max_speakers` (Obergrenze aus der Anwesenheit, TOOL-79; fehlt in älteren Dateien und gilt dann als `null`), `audio_sha256` des Segment-WAVs, `turns` und `exclusive_turns` (`[{start_ms, end_ms, label}]`), dazu `elapsed_ms`, die Dauer des Modellaufrufs, der die Datei erzeugt hat (`null` in Dateien von vor TOOL-59; eine wiederverwendete Datei behält ihren Wert). Nur die exklusiven Turns, in denen immer genau eine Person spricht, bestimmen die Wort-Labels; aus den überlappenden Turns entstehen `overlaps`. `transcript diarize` schreibt danach nur die Normalform neu (`update_reference`), die ASR-Rohdatei bleibt unberührt. Code: `src/transcript/diarization/`.
-- **`diarization`** hält die Metadaten getrennt von `asr`: `backend_id`, `model`, `model_version`, `settings`, `num_speakers` (die Vorgabe, nicht das Ergebnis), `max_speakers` (die Obergrenze aus der Anwesenheit, TOOL-79; `null`: keine, auch in älteren Dateien ohne das Feld), `labels` (alle Labels des Segments), `overlaps` (`[{start_ms, end_ms}]`, Bereiche mit Übersprechen) und `min_turn_ms` (die Schwelle, mit der geteilt wurde; `null`: nicht geteilt). Ist es gesetzt, darf kein Wort und keine Passage ein Label außerhalb von `labels` tragen.
+- **`diarization`** hält die Metadaten getrennt von `asr`: `backend_id`, `model`, `model_version`, `settings`, `num_speakers` (die Vorgabe, nicht das Ergebnis), `max_speakers` (die Obergrenze aus der Anwesenheit, TOOL-79; `null`: keine, auch in älteren Dateien ohne das Feld), `labels` (alle Labels des Segments), `overlaps` (`[{start_ms, end_ms}]`, Bereiche mit Übersprechen), `min_turn_ms` (die Schwelle, mit der geteilt wurde; `null`: nicht geteilt) und `speech` (`[{start_ms, end_ms}]`, seit TOOL-116: alle Turns ohne Label zu sortierten, getrennten Bereichen zusammengefasst, in denen irgendjemand spricht; `null`: nicht festgehalten, etwa in älteren Dateien). Aus `speech` und den Wortzeiten erkennt die Bewertung Sprache ohne Wörter. Ist `diarization` gesetzt, darf kein Wort und keine Passage ein Label außerhalb von `labels` tragen.
 
 ## Versionierung
 
-`format_version` steht an erster Stelle. Geschrieben wird immer `3`. `load_reference` liest `1` bis `3`. Bei `1` ist `knowledge_snapshot_id` `null`. Bei `1` und `2` fehlen `asr_passage` und `min_turn_ms`: Jede Passage ist dann eine ganze Backend-Passage (`asr_passage` = `index`), und `transcript status` meldet die Passagen als `cut outdated`, bis `transcript diarize` oder `process` sie teilt. Jede andere Version lehnt es ab und verlangt, das Segment neu zu transkribieren. Schreibt `transcript diarize` eine ältere Datei neu, wird sie dabei zu `3`. Eine Änderung, die alte Dateien unlesbar macht, erhöht die Version. Fehlermeldungen beim Laden nennen Datei, Feld und Passagennummer, nie Text, Keywords oder Labels.
+`format_version` steht an erster Stelle. Geschrieben wird immer `4`. `load_reference` liest `1` bis `4`. Bei `1` ist `knowledge_snapshot_id` `null`. Bei `1` und `2` fehlen `asr_passage` und `min_turn_ms`: Jede Passage ist dann eine ganze Backend-Passage (`asr_passage` = `index`), und `transcript status` meldet die Passagen als `cut outdated`, bis `transcript diarize` oder `process` sie teilt. Bei `1` bis `3` fehlt `diarization.speech`: `transcript status` meldet das Segment als `speech ranges missing`, bis `transcript diarize` oder `process` die Bereiche aus der gespeicherten Rohform der Diarisierung ergänzt. Das lädt kein Modell und lässt Passagen und `processed_at` unverändert. Jede andere Version lehnt es ab und verlangt, das Segment neu zu transkribieren. Schreibt `transcript diarize` eine ältere Datei neu, wird sie dabei zu `4`. Eine Änderung, die alte Dateien unlesbar macht, erhöht die Version. Fehlermeldungen beim Laden nennen Datei, Feld und Passagennummer, nie Text, Keywords oder Labels.
 
 ## Beispiel
 
@@ -106,7 +106,7 @@ Erfundener Inhalt, gekürzt auf eine Passage:
 
 ```json
 {
-  "format_version": 3,
+  "format_version": 4,
   "session": {"group": "beispielgruppe", "ordinal": 42},
   "play_session_id": 4711,
   "segment": {"index": 1, "file": "segment-01.wav", "source_sha256": "abab…"},
@@ -134,7 +134,8 @@ Erfundener Inhalt, gekürzt auf eine Passage:
     "max_speakers": 4,
     "labels": ["SPEAKER_00", "SPEAKER_01"],
     "overlaps": [{"start_ms": 1180, "end_ms": 1420}],
-    "min_turn_ms": 500
+    "min_turn_ms": 500,
+    "speech": [{"start_ms": 0, "end_ms": 2400}]
   },
   "raw_file": "segment-01.raw.json",
   "passages": [
