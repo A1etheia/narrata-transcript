@@ -438,6 +438,10 @@ Die Konsole bekommt Zähler, Anteile und Zeiten, nie Text, Tokens, Namen oder Sp
 - **Neu markierte Passagen:** die `confident`-Passagen, die eine Stelle berührt, oder, wenn sie keine berührt, die davor und die danach. „Zuwachs“ ist ihre Zeit an der Zeit aller Passagen, in Punkten.
 - **Je Referenz und Lauf:** Auslassungen mit Wortzeit an einer `gap`-Pause, in einer `sparse`-Passage, in einer Stelle und in einer neu markierten Passage; die längste Folge ausgelassener Wörter und ihr Teil in einer Stelle; die Referenzwörter in den Stellen und wie viele davon fehlen. Wortzeit wie in `omissions.py`, Median über die Läufe der Variante.
 - **Zuletzt** je Einstellung die Summe über die Referenzen des Aufrufs, je Referenz das Mittel der Läufe. Die Go-Regel zählt über beide Sitzungen; die Summen der beiden Aufrufe werden addiert.
+- **Umsetzung (TOOL-116):** Seit die Bewertung den Hinweis als Grund `wordless_speech` führt, bewertet `hint.py` jeden Lauf zweimal. Bericht: [`docs/spikes/TOOL-116-hinweis-in-der-bewertung.md`](../../docs/spikes/TOOL-116-hinweis-in-der-bewertung.md).
+  - *Basis:* ohne die Sprachbereiche der Diarisierung, wie in TOOL-107. Daraus stammen „markierte Zeit heute“, `gap`, `sparse` und alle Zeilen der Variation.
+  - *Zeile „Umsetzung“:* die Stellen aus `uncertainty.wordless_speech` mit `wordless_speech_ms` aus `--config` und die Passagen, die erst mit dem Grund nicht mehr `confident` sind.
+  - *Kontrolle je Lauf:* Stellen und neu markierte Passagen der Umsetzung gegen die der Go-Regel, als Zeitbereiche verglichen, dazu die Zahl der Passagen mit dem Grund und der Zuwachs. Ändern die Sprachbereiche einen anderen Grund, bricht das Skript ab.
 - **`--sample N`** zieht mit festem Zufallswert N Stellen (2 s, 1 s Brücke) aus Seed 1, die kein Fenster aus `--clip` berühren, und schreibt je Stelle ein Zeitfenster mit 3 s Rand.
 - **`--sampled`** zählt aus, was getippt wurde: „Sprache fehlt“, wenn gegen die Wörter des Laufs im Fenster mindestens 2 getippte Wörter ausgelassen sind; „keine Sprache“, wenn das so vermerkt ist; sonst „Sprache vom Lauf erkannt“.
 

@@ -14,6 +14,11 @@ the spots and which `confident` passages the hint would flag; per clip it
 counts the omissions at a pause `gap` names, in a passage `sparse` names and in
 a spot.
 
+Since TOOL-116 the rating has the hint as its reason `wordless_speech`. The
+spike keeps its base: every run is rated without the diarization's speech
+ranges, as in TOOL-107, and once more with them. The tables get a row for the
+rating's own spots, and a control sets them against the spots of the go rule.
+
 `--sample` draws spots of seed 1 outside the clips and writes their time
 windows to `review/calibration/hint-sample.txt` of the session, unless the file
 exists. `--sampled` counts what was typed there. Nothing else is written.
@@ -24,6 +29,7 @@ token, no names and no speaker labels.
 
 import argparse
 import bisect
+import dataclasses
 import itertools
 import math
 import random
@@ -75,9 +81,12 @@ class Setting:
     least_ms: int
     bridge_ms: int
     cap_ms: float = math.inf  # a word counts as at most this long
+    label: str = ""  # set for the row that is no variation of the spike's spots
 
     @property
     def name(self) -> str:
+        if self.label:
+            return self.label
         cap = "" if self.cap_ms == math.inf else ", Wortlänge gekappt"
         return (
             f"ab {asr._decimal(self.least_ms / 1000)} s, Brücke "
@@ -90,6 +99,10 @@ SETTINGS = (
     *(Setting(least, bridge) for least in LEAST_MS for bridge in BRIDGES_MS),
     Setting(RULE.least_ms, RULE.bridge_ms, cap_ms=MAX_WORD_MS),
 )
+# the spots and the newly flagged passages of the rating itself (TOOL-116); its
+# least length is `wordless_speech_ms` of the configuration, and it has no bridge
+PRODUCTION = Setting(0, 0, label="Umsetzung, Grund `wordless_speech`")
+ROWS = (*SETTINGS, PRODUCTION)
 
 
 # --- one run ------------------------------------------------------------------------
@@ -110,6 +123,10 @@ class Rated:
     sparse: Ranges  # the passages `sparse` names
     total_ms: int  # the time of all passages
     flagged: float  # the share of it in passages not rated `confident`
+    # what the rating does with the diarization's speech ranges (TOOL-116)
+    spots: Ranges  # where its rule finds speech without words
+    reasoned: int  # passages with the reason `wordless_speech`
+    fresh: tuple[tuple[int, int], ...]  # the passages only that reason flags
 
     def passages(self, spot: tuple[int, int]) -> tuple[list[int], bool]:
         """The passages a spot touches, else the one before and the one after.
@@ -155,7 +172,28 @@ def rated(
         stored, turns, config.diarization_min_turn_ms
     )
     limits = config.review_uncertainty
-    ratings = uncertainty.assess(reference, None, limits)
+    heard = reference.diarization
+    if heard is None or heard.speech is None:
+        raise SpikeError(f"{label}: the diarization has no speech ranges")
+    # the base of TOOL-107: the same passages, rated without the speech ranges
+    base = dataclasses.replace(
+        reference, diarization=dataclasses.replace(heard, speech=None)
+    )
+    ratings = uncertainty.assess(base, None, limits)
+    hinted = uncertainty.assess(reference, None, limits)
+    fresh: list[tuple[int, int]] = []
+    reasoned = 0
+    for passage, before, after in zip(reference.passages, ratings, hinted, strict=True):
+        others = tuple(r for r in after.reasons if r.rule != "wordless_speech")
+        if others != before.reasons:
+            raise SpikeError(f"{label}: the speech ranges change another reason")
+        reasoned += len(after.reasons) - len(others)
+        if before.level == "confident" and after.level != "confident":
+            start, end = uncertainty._span(passage)
+            fresh.append((start, max(start, end)))
+    found = uncertainty.wordless_speech(
+        reference, heard.speech, limits.wordless_speech_ms
+    )
     gaps: list[tuple[int, int]] = []
     sparse: list[tuple[int, int]] = []
     for passage, rating in zip(reference.passages, ratings, strict=True):
@@ -181,6 +219,11 @@ def rated(
         sparse=Ranges.union(sparse),
         total_ms=total_ms,
         flagged=flagged,
+        spots=Ranges(
+            tuple(start for start, _ in found), tuple(end for _, end in found)
+        ),
+        reasoned=reasoned,
+        fresh=tuple(sorted(fresh)),
     )
 
 
@@ -225,15 +268,31 @@ def cost(one: Rated, found: Ranges) -> Cost:
         where, new = place(one, spot)
         places[where] += 1
         fresh.update(new)
-    spans = [(one.starts[n], one.ends[n]) for n in sorted(fresh)]
+    return _cost(
+        one, found, places, [(one.starts[n], one.ends[n]) for n in sorted(fresh)]
+    )
+
+
+def produced(one: Rated) -> Cost:
+    """What the rating's own reason adds: its spots and the passages it flags."""
+    places = Counter(place(one, spot)[0] for spot in one.spots.spans())
+    return _cost(one, one.spots, places, one.fresh)
+
+
+def _cost(
+    one: Rated,
+    found: Ranges,
+    places: Mapping[str, int],
+    fresh: Sequence[tuple[int, int]],
+) -> Cost:
     return Cost(
         spots=len(found.starts),
         spot_ms=found.total,
         places=places,
-        fresh=Ranges.union(spans),
+        fresh=Ranges.union(fresh),
         passages=len(fresh),
         flagged=one.flagged,
-        added=sum(end - start for start, end in spans) / (one.total_ms or 1),
+        added=sum(end - start for start, end in fresh) / (one.total_ms or 1),
     )
 
 
@@ -287,7 +346,7 @@ def print_segment(
     rule = "| --- |" + " --- |" * (head.count("|") + 1)
     print(f"| Stellen | {head} |")
     print(rule)
-    for setting in SETTINGS:
+    for setting in ROWS:
         print(f"| {setting.name} | {_cost_cells(list(costs[setting].values()))} |")
     print()
     print(f"Je Lauf, Stellen {RULE.name}:")
@@ -296,6 +355,42 @@ def print_segment(
     print(rule)
     for one in runs:
         print(f"| {one.label} | {_cost_cells([costs[RULE][one]])} |")
+    print()
+
+
+def print_control(
+    runs: Sequence[Rated],
+    found: Mapping[Rated, Ranges],  # the spots of the go rule
+    costs: Mapping[Setting, Mapping[Rated, Cost]],
+    least_ms: int,
+) -> None:
+    """The rating's reason against what the spike computes for the go rule."""
+    print("## Kontrolle: Umsetzung gegen den Spike")
+    print()
+    print(
+        f"Spike: Stellen {RULE.name}, Passagen nach `Rated.passages`. Umsetzung: "
+        f"Grund `wordless_speech` mit `wordless_speech_ms` {least_ms}, ohne Brücke. "
+        "Je Zelle Spike / Umsetzung."
+    )
+    print()
+    print(
+        "| Lauf | Stellen | Zeit in den Stellen (min) | dieselben Stellen | Passagen "
+        "mit dem Grund | neu markierte Passagen | dieselben Passagen | Zuwachs "
+        "(Punkte) |"
+    )
+    print("| --- |" + " --- |" * 7)
+    for one in runs:
+        spike, own = costs[RULE][one], costs[PRODUCTION][one]
+        assigned = {n for spot in found[one].spans() for n in one.passages(spot)[0]}
+        print(
+            f"| {one.label} | {spike.spots} / {own.spots} | "
+            f"{asr._decimal(spike.spot_ms / 60_000)} / "
+            f"{asr._decimal(own.spot_ms / 60_000)} | "
+            f"{omissions._yes(found[one] == one.spots)} | "
+            f"{len(assigned)} / {one.reasoned} | {spike.passages} / {own.passages} | "
+            f"{omissions._yes(spike.fresh == own.fresh)} | "
+            f"{seeds._points(spike.added)} / {seeds._points(own.added)} |"
+        )
     print()
 
 
@@ -400,7 +495,7 @@ def print_rule(
         "Referenzwörter in Stellen |"
     )
     print("| --- |" + " --- |" * 8)
-    for setting in SETTINGS:
+    for setting in ROWS:
         own = [list(found[clip.name][setting].values()) for clip in clips]
         rating = _total(own, lambda s: s.rating)
         more = _total(own, lambda s: s.more)
@@ -583,7 +678,12 @@ def measure(
         setting: {one: cost(one, own[one]) for one in runs}
         for setting, own in found.items()
     }
+    found[PRODUCTION] = {one: one.spots for one in runs}
+    costs[PRODUCTION] = {one: produced(one) for one in runs}
     print_segment(runs, costs, _stored_share(paths, name, config))
+    print_control(
+        runs, found[RULE], costs, config.review_uncertainty.wordless_speech_ms
+    )
     per_clip: dict[str, dict[Setting, dict[Rated, Shown]]] = {}
     for clip in clips:
         hand = calibration.read_hand_reference(
