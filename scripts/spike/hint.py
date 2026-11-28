@@ -3,6 +3,8 @@
     hint.py <group>/<ordinal> [--variant norm] [--seeds 3] [--clip ...]
     hint.py <group>/<ordinal> --sample N [--clip ...]
     hint.py <group>/<ordinal> --sampled
+    hint.py <group>/<ordinal> --sample N --capped [--clip ...]
+    hint.py <group>/<ordinal> --sampled --capped
 
 Reads the stored runs of `asr.py`, the session's diarization of segment 1 and
 the hand references under `review/calibration/`. Every run gets its passages cut
@@ -21,7 +23,9 @@ rating's own spots, and a control sets them against the spots of the go rule.
 
 `--sample` draws spots of seed 1 outside the clips and writes their time
 windows to `review/calibration/hint-sample.txt` of the session, unless the file
-exists. `--sampled` counts what was typed there. Nothing else is written.
+exists. `--sampled` counts what was typed there. With `--capped` both work on
+the spots that only appear with the word length capped, in
+`hint-sample-capped.txt` (TOOL-116). Nothing else is written.
 
 Privacy (TOOL-66): the console gets counts, shares and times only, no text, no
 token, no names and no speaker labels.
@@ -63,6 +67,9 @@ BRIDGES_MS = (500, 1_000, 2_000)  # a pause between words up to this is no spot
 SAMPLE_MARGIN_MS = 3_000  # audio around a sampled spot
 SAMPLE_SEED = 107
 SAMPLE_FILE = "hint-sample.txt"
+# TOOL-116: spots that only appear with the word length capped
+CAPPED_SAMPLE_SEED = 116
+CAPPED_SAMPLE_FILE = "hint-sample-capped.txt"
 MISSING_WORDS = 2  # typed words the run lacks before a spot counts as lost speech
 NO_SPEECH = "keine sprache"
 
@@ -95,9 +102,10 @@ class Setting:
 
 
 RULE = Setting(LONG_SILENT_MS, BRIDGE_WORDS_MS)  # what the go rule is measured at
+CAPPED = Setting(RULE.least_ms, RULE.bridge_ms, cap_ms=MAX_WORD_MS)
 SETTINGS = (
     *(Setting(least, bridge) for least in LEAST_MS for bridge in BRIDGES_MS),
-    Setting(RULE.least_ms, RULE.bridge_ms, cap_ms=MAX_WORD_MS),
+    CAPPED,
 )
 # the spots and the newly flagged passages of the rating itself (TOOL-116); its
 # least length is `wordless_speech_ms` of the configuration, and it has no bridge
@@ -522,7 +530,23 @@ class Entry:
     text: str
 
 
-def draw(found: Ranges, clips: Sequence[HandClip], count: int) -> list[tuple[int, int]]:
+def only_capped(one: Rated, speech: Ranges) -> Ranges:
+    """The spots that only appear with the word length capped.
+
+    A capped spot that overlaps a spot of the go rule is that spot grown into
+    the word before it, and the first sample has already heard those.
+    """
+    known = found_spots(one, speech, RULE)
+    return Ranges.union(
+        spot
+        for spot in found_spots(one, speech, CAPPED).spans()
+        if not seeds._touches(spot, known)
+    )
+
+
+def draw(
+    found: Ranges, clips: Sequence[HandClip], count: int, seed: int = SAMPLE_SEED
+) -> list[tuple[int, int]]:
     """`count` spots that touch no clip, at random with a fixed seed, by time."""
     free = [
         spot
@@ -531,14 +555,18 @@ def draw(found: Ranges, clips: Sequence[HandClip], count: int) -> list[tuple[int
     ]
     if len(free) < count:
         raise SpikeError(f"only {len(free)} spots outside the clips")
-    return sorted(random.Random(SAMPLE_SEED).sample(free, count))
+    print(f"{len(found.starts)} Stellen, davon {len(free)} außerhalb der Referenzen.")
+    print()
+    return sorted(random.Random(seed).sample(free, count))
 
 
-def write_sample(path: Path, label: str, drawn: Sequence[tuple[int, int]]) -> None:
+def write_sample(
+    path: Path, title: str, label: str, drawn: Sequence[tuple[int, int]]
+) -> None:
     if path.exists():
         raise SpikeError(f"{path.name} exists and is never replaced")
     lines = [
-        f"# Stichprobe TOOL-107, Stellen aus {label}.",
+        f"# Stichprobe {title}, Stellen aus {label}.",
         "# Unter jede Zeile mit [Nummer] tippen, was im Zeitfenster gesagt wird,",
         '# oder "keine Sprache". Die Kopfzeilen bitte nicht ändern.',
         "",
@@ -587,7 +615,7 @@ LOST, SILENT, HEARD, OPEN = (
 )
 
 
-def print_sampled(one: Rated, entries: Sequence[Entry]) -> None:
+def print_sampled(one: Rated, entries: Sequence[Entry], what: str = "Stellen") -> None:
     rows: dict[str, Counter[str]] = {name: Counter() for name in (*PLACES, "gesamt")}
     for entry in entries:
         where, _ = place(one, entry.spot)
@@ -611,7 +639,7 @@ def print_sampled(one: Rated, entries: Sequence[Entry]) -> None:
             rows[name].update(
                 {kind: 1, "spots": 1, "typed": len(typed), "lacking": lacking}
             )
-    print(f"## Hörstichprobe, Stellen aus {one.label}")
+    print(f"## Hörstichprobe, {what} aus {one.label}")
     print()
     print(
         f"| Stelle liegt | Stellen | {LOST} | {SILENT} | {HEARD} | {OPEN} | "
@@ -731,19 +759,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--sampled", action="store_true", help="count what was typed for the sample"
     )
+    parser.add_argument(
+        "--capped",
+        action="store_true",
+        help="with --sample or --sampled: the spots that only appear with the word "
+        f"length capped, in {CAPPED_SAMPLE_FILE} (TOOL-116)",
+    )
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
         paths = config.session_paths(SessionKey.parse(args.session))
         clips = args.clip or denoise.CLIPS
-        sample = paths.review_dir / "calibration" / SAMPLE_FILE
+        if args.capped and args.sample is None and not args.sampled:
+            raise SpikeError("--capped goes with --sample or --sampled")
+        sample = (
+            paths.review_dir
+            / "calibration"
+            / (CAPPED_SAMPLE_FILE if args.capped else SAMPLE_FILE)
+        )
         if args.sample is not None or args.sampled:
             runs, speech = load(paths, args.variant, 1, config)
+            one = runs[0]
             if args.sampled:
-                print_sampled(runs[0], read_sample(sample))
+                kind = (
+                    "Stellen nur mit gekappter Wortlänge" if args.capped else "Stellen"
+                )
+                print_sampled(one, read_sample(sample), kind)
+            elif args.capped:
+                drawn = draw(
+                    only_capped(one, speech), clips, args.sample, CAPPED_SAMPLE_SEED
+                )
+                write_sample(
+                    sample, "TOOL-116, nur mit gekappter Wortlänge", one.label, drawn
+                )
             else:
-                drawn = draw(found_spots(runs[0], speech, RULE), clips, args.sample)
-                write_sample(sample, runs[0].label, drawn)
+                drawn = draw(found_spots(one, speech, RULE), clips, args.sample)
+                write_sample(sample, "TOOL-107", one.label, drawn)
         else:
             measure(paths, args.variant, args.seeds, clips, config)
     except (SpikeError, ValueError, OSError, DataFileError) as error:
