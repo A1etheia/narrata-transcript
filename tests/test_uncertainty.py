@@ -21,6 +21,7 @@ from transcript.reference import (
     Overlap,
     Passage,
     ReferenceTranscript,
+    Speech,
     Word,
     update_reference,
 )
@@ -82,8 +83,11 @@ def transcript(
     )
 
 
-def diarized(*overlaps: Overlap) -> Diarization:
-    return Diarization("fake", "fake", ("SPEAKER_00", "SPEAKER_01"), overlaps=overlaps)
+def diarized(*overlaps: Overlap, speech: tuple[Speech, ...] | None = ()) -> Diarization:
+    """A diarization that heard no one unless `speech` says where."""
+    return Diarization(
+        "fake", "fake", ("SPEAKER_00", "SPEAKER_01"), overlaps=overlaps, speech=speech
+    )
 
 
 def hint(signal: str = "known_variant", ambiguous: bool = False) -> Hint:
@@ -139,7 +143,7 @@ class LevelTest(unittest.TestCase):
 
         self.assertEqual(rating.level, "confident")
         self.assertEqual(rating.reasons, ())
-        self.assertEqual(rating.missing, ("speaker",))
+        self.assertEqual(rating.missing, ("speaker", "speech"))
 
     def test_the_level_is_the_highest_of_the_reasons(self) -> None:
         reference = transcript(
@@ -309,7 +313,7 @@ class NoSignalTest(unittest.TestCase):
         self.assertEqual(rules(rating), ["no_signals"])
         self.assertEqual(
             rating.missing,
-            ("word_confidence", "segment_signals", "word_times", "speaker"),
+            ("word_confidence", "segment_signals", "word_times", "speaker", "speech"),
         )
 
     def test_times_alone_never_make_a_passage_confident(self) -> None:
@@ -482,6 +486,136 @@ class HintTest(unittest.TestCase):
         self.assertIn("hints", rate(transcript(passage(words(0.9)))).missing)
 
 
+def late(start: int, index: int = 3) -> Word:
+    """A word of `words()`' kind at `start`."""
+    return Word(f"wort{index}", start, start + 250, 0.9, "SPEAKER_00")
+
+
+def wordless(rating: PassageRating) -> list[Reason]:
+    return [r for r in rating.reasons if r.rule == "wordless_speech"]
+
+
+class WordlessSpeechTest(unittest.TestCase):
+    """`words(0.9, 0.9)` end at 550 ms."""
+
+    def test_speech_in_a_pause_of_a_passage_names_the_word_after_it(self) -> None:
+        found = (*words(0.9, 0.9, 0.9), late(3400))  # as in the gap test
+        reference = transcript(
+            passage(found), diarization=diarized(speech=(Speech(0, 3650),))
+        )
+
+        rating = rate(reference)
+
+        self.assertEqual(
+            rating.reasons,
+            (
+                Reason("gap", "needs_review", 2550, 2500, (3,)),
+                Reason("wordless_speech", "needs_review", 2550, 2000, (3,)),
+            ),
+        )
+        self.assertNotIn("speech", rating.missing)
+
+    def test_only_the_part_the_diarization_hears_counts(self) -> None:
+        found = (*words(0.9, 0.9, 0.9), late(3400))
+        for heard, values in (((1000, 3000), [2000]), ((1000, 2999), [])):
+            with self.subTest(heard=heard):
+                reference = transcript(
+                    passage(found), diarization=diarized(speech=(Speech(*heard),))
+                )
+
+                self.assertEqual([r.value for r in wordless(rate(reference))], values)
+
+    def test_speech_between_two_passages_stands_at_both(self) -> None:
+        reference = transcript(
+            passage(words(0.9, 0.9), index=1),
+            passage((late(4000, 0), late(4300, 1)), index=2),
+            passage((late(9000, 0),), index=3),
+            diarization=diarized(speech=(Speech(0, 4550), Speech(9000, 9250))),
+        )
+
+        before, after, far = assess(reference, None, LIMITS)
+
+        self.assertEqual(
+            before.reasons,
+            (Reason("wordless_speech", "needs_review", 3450, 2000, (1,)),),
+        )
+        self.assertEqual(
+            after.reasons,
+            (Reason("wordless_speech", "needs_review", 3450, 2000, (0,)),),
+        )
+        self.assertEqual(far.reasons, ())
+
+    def test_speech_within_the_span_of_a_passage_stays_with_it(self) -> None:
+        reference = transcript(
+            passage(words(0.9, 0.9), index=1, end_ms=4000),
+            passage((late(4000, 0), late(4300, 1)), index=2),
+            diarization=diarized(speech=(Speech(0, 4550),)),
+        )
+
+        first, second = assess(reference, None, LIMITS)
+
+        self.assertEqual([r.words for r in wordless(first)], [(1,)])
+        self.assertEqual(wordless(second), [])
+
+    def test_several_spots_give_one_reason_with_the_longest(self) -> None:
+        found = (*words(0.9, 0.9), late(3000, 2), late(7000))
+        reference = transcript(
+            passage(found), diarization=diarized(speech=(Speech(0, 7250),))
+        )
+
+        self.assertEqual(
+            wordless(rate(reference)),
+            [Reason("wordless_speech", "needs_review", 3750, 2000, (2, 3))],
+        )
+
+    def test_the_threshold_decides(self) -> None:
+        reference = transcript(
+            passage((*words(0.9, 0.9), late(2400, 2))),
+            diarization=diarized(speech=(Speech(0, 2650),)),
+        )
+
+        self.assertEqual(wordless(rate(reference)), [])
+        touchy = UncertaintyThresholds(wordless_speech_ms=1850)
+        self.assertEqual(
+            [(r.value, r.threshold) for r in wordless(rate(reference, limits=touchy))],
+            [(1850, 1850)],
+        )
+
+    def test_a_pause_nobody_speaks_in_is_no_wordless_speech(self) -> None:
+        found = (*words(0.9, 0.9, 0.9), late(3400))
+        reference = transcript(
+            passage(found), diarization=diarized(speech=(Speech(0, 850),))
+        )
+
+        self.assertEqual(rules(rate(reference)), ["gap"])
+
+    def test_a_passage_without_times_takes_none(self) -> None:
+        untimed = (Word("wort", confidence=0.9),)
+        reference = transcript(
+            passage(untimed, start_ms=None, end_ms=None),
+            capabilities={},
+            diarization=diarized(speech=(Speech(0, 5000),)),
+        )
+
+        rating = rate(reference)
+
+        self.assertEqual(rating.reasons, ())
+        self.assertNotIn("speech", rating.missing)
+
+    def test_without_speech_ranges_the_family_is_missing(self) -> None:
+        found = (*words(0.9, 0.9, 0.9), late(3400))
+        for name, diarization in (
+            ("no diarization", None),
+            ("format 3", diarized(speech=None)),
+        ):
+            with self.subTest(name):
+                rating = rate(transcript(passage(found), diarization=diarization))
+
+                self.assertEqual(rules(rating), ["gap"])
+                self.assertIn("speech", rating.missing)
+        self.assertNotIn("speaker", rating.missing)  # format 3 has speaker data
+
+
 class RatingFileTest(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
@@ -512,6 +646,30 @@ class RatingFileTest(unittest.TestCase):
         self.assertEqual(data["knowledge_snapshot_id"], "ab" * 32)
         self.assertEqual(
             data["counts"], {"confident": 0, "needs_review": 1, "uncertain": 1}
+        )
+
+    def test_wordless_speech_is_stored_with_value_and_threshold(self) -> None:
+        reference = transcript(
+            passage((*words(0.9, 0.9, 0.9), late(3400))),
+            diarization=diarized(speech=(Speech(0, 3650),)),
+        )
+        update_reference(self.paths, reference)
+
+        assess_session(self.paths, [1], LIMITS)
+
+        self.assertIn(
+            {
+                "rule": "wordless_speech",
+                "level": "needs_review",
+                "value": 2550,
+                "threshold": 2000,
+                "words": [3],
+            },
+            self.stored()["passages"][0]["reasons"],
+        )
+        self.assertEqual(self.stored()["thresholds"]["wordless_speech_ms"], 2000)
+        self.assertEqual(
+            load_assessment(self.paths, 1).ratings, assess(reference, None, LIMITS)
         )
 
     def test_the_file_holds_no_text(self) -> None:
@@ -558,7 +716,8 @@ class RatingFileTest(unittest.TestCase):
         assess_session(self.paths, [1], LIMITS)
         data = self.stored()
         # 1: before `similar_archive_level` (TOOL-99)
-        for version in (1, UNCERTAINTY_FORMAT_VERSION + 1):
+        # 2: before `wordless_speech` (TOOL-116)
+        for version in (1, 2, UNCERTAINTY_FORMAT_VERSION + 1):
             self.rewrite({**data, "format_version": version})
             with self.assertRaisesRegex(UncertaintyError, "run transcript assess"):
                 load_assessment(self.paths, 1)

@@ -116,6 +116,9 @@ review:
     # Mindestdauer in ms, ab der Übersprechen in einer Passage zählt; kürzeres ist
     # bei einer Runde am Tisch der Normalfall.
     crosstalk_ms: 1000
+    # Sprache ohne Wörter: Mindestdauer in ms, ab der eine Stelle zählt, an der die
+    # Diarisierung jemanden hört und das Transkript kein Wort hat (TOOL-116).
+    wordless_speech_ms: 2000
     # Stufe, auf die ein Hinweis similar die Passage hebt; confident heißt keine.
     similar_level: needs_review
     # Dasselbe für similar-Hinweise, die nur über den Klang gefunden wurden. Sie

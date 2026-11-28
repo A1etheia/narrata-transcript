@@ -120,6 +120,8 @@ class UncertaintyThresholds:
     gap_ms: int = 2500  # longest silence between two words of a passage
     min_words_per_second: float = 1.0  # sparser speech may hide omitted words
     crosstalk_ms: int = 1000  # shorter crosstalk in a passage is table noise
+    # speech the diarization hears without a word, from this length on (TOOL-116)
+    wordless_speech_ms: int = 2000
     similar_level: Level = "needs_review"  # what a `similar` hint raises to
     # the same for a `similar` hint found by sound alone; most are false alarms
     similar_sound_level: Level = "confident"
@@ -158,6 +160,7 @@ _UNCERTAINTY_SPEC: dict[str, _Spec] = {
     "gap_ms": ("whole", 100, 60000),
     "min_words_per_second": ("number", 0, 10),
     "crosstalk_ms": ("whole", 1, 60000),
+    "wordless_speech_ms": ("whole", 100, 60000),
     "similar_level": ("choice", LEVELS, None),
     "similar_sound_level": ("choice", LEVELS, None),
     "similar_archive_level": ("choice", LEVELS, None),
