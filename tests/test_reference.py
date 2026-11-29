@@ -1,3 +1,4 @@
+import dataclasses
 import datetime
 import json
 import tempfile
@@ -32,6 +33,7 @@ from transcript.reference import (
     ReferenceError,
     ReferenceTranscript,
     SegmentRef,
+    Speech,
     Word,
     failed_reference,
     from_backend_result,
@@ -118,6 +120,10 @@ def full() -> ReferenceTranscript:
             max_speakers=3,
             labels=("SPEAKER_00", "SPEAKER_01"),
             overlaps=(Overlap(start_ms=900, end_ms=1100),),
+            speech=(
+                Speech(start_ms=0, end_ms=1500),
+                Speech(start_ms=1800, end_ms=2400),
+            ),
         ),
         passages=(
             Passage(
@@ -196,6 +202,38 @@ class RoundTripTest(ReferenceTestCase):
         assert loaded.diarization is not None
         self.assertIsNone(loaded.diarization.max_speakers)
         self.assertEqual(loaded.diarization.num_speakers, 2)
+
+    def test_version_3_is_read_without_speech_ranges(self) -> None:
+        data = to_json(full())
+        data["format_version"] = 3
+        del data["diarization"]["speech"]  # as written before TOOL-116
+        self.store(data)
+
+        loaded = load_reference(self.paths, 1)
+
+        assert loaded.diarization is not None
+        self.assertIsNone(loaded.diarization.speech)
+        self.assertEqual(loaded.diarization.overlaps, full().diarization.overlaps)
+
+    def test_no_speech_at_all_is_kept_apart_from_unknown(self) -> None:
+        silent = dataclasses.replace(full().diarization, speech=())
+        self.store(to_json(dataclasses.replace(full(), diarization=silent)))
+
+        self.assertEqual(load_reference(self.paths, 1).diarization.speech, ())
+
+    def test_speech_ranges_out_of_order_touching_or_empty_are_rejected(self) -> None:
+        for name, ranges in (
+            ("out of order", [(500, 900), (0, 300)]),
+            ("touching", [(0, 300), (300, 900)]),
+            ("empty", [(300, 300)]),
+        ):
+            with self.subTest(name):
+                data = to_json(full())
+                data["diarization"]["speech"] = [
+                    {"start_ms": start, "end_ms": end} for start, end in ranges
+                ]
+
+                self.assertIn("speech", self.assert_rejected(data))
 
     def test_a_failed_segment_has_an_error_and_no_passages(self) -> None:
         reference = minimal(

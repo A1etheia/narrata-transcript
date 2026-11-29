@@ -31,11 +31,13 @@ from transcript.reference import (
     Overlap,
     Passage,
     ReferenceTranscript,
+    Speech,
     load_reference,
 )
 from transcript.session import SessionPaths
 
-UNCERTAINTY_FORMAT_VERSION = 2
+# 3: the rule `wordless_speech`, its family `speech` and its threshold (TOOL-116)
+UNCERTAINTY_FORMAT_VERSION = 3
 
 
 class UncertaintyError(DataFileError):
@@ -54,12 +56,16 @@ Rule = Literal[
     "missing_times",
     "speaker_unclear",
     "crosstalk",
+    "wordless_speech",
     "known_variant",
     "ambiguous",
     "similar",
 ]
-# Signal families a rule needs; a passage lists those it lacks.
-Family = Literal["word_confidence", "segment_signals", "word_times", "speaker", "hints"]
+# Signal families a rule needs; a passage lists those it lacks. `speech` is the
+# diarization's record of where anyone speaks.
+Family = Literal[
+    "word_confidence", "segment_signals", "word_times", "speaker", "speech", "hints"
+]
 # Families that say how sure the recognition itself was. Times, speakers and
 # hints can raise a level but never make a passage confident on their own.
 _QUALITY: tuple[Family, ...] = ("word_confidence", "segment_signals")
@@ -98,27 +104,43 @@ def assess(
     Hints made from another version of the transcript are not used.
     """
     used = usable_hints(hints, reference)
+    diarization = reference.diarization
     rater = _Rater(
         thresholds,
         timed=reference.asr.delivers_times,
-        overlaps=None
-        if reference.diarization is None
-        else _Overlaps(reference.diarization.overlaps),
+        overlaps=None if diarization is None else _Overlaps(diarization.overlaps),
+        wordless=None
+        if diarization is None or diarization.speech is None
+        else _by_passage(
+            reference.passages,
+            wordless_speech(
+                reference,
+                diarization.speech,
+                thresholds.wordless_speech_ms,
+                thresholds.wordless_word_cap_ms,
+            ),
+        ),
         hints=None if used is None else used.by_passage(),
     )
     return tuple(rater.rate(passage) for passage in reference.passages)
+
+
+def _merged(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """`spans` sorted, with overlapping and touching ones joined."""
+    merged: list[list[int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(start, end) for start, end in merged]
 
 
 class _Overlaps:
     """Crosstalk ranges, merged and sorted, for a lookup per passage."""
 
     def __init__(self, overlaps: Sequence[Overlap]) -> None:
-        merged: list[list[int]] = []
-        for overlap in sorted(overlaps, key=lambda o: (o.start_ms, o.end_ms)):
-            if merged and overlap.start_ms <= merged[-1][1]:
-                merged[-1][1] = max(merged[-1][1], overlap.end_ms)
-            else:
-                merged.append([overlap.start_ms, overlap.end_ms])
+        merged = _merged((o.start_ms, o.end_ms) for o in overlaps)
         self._starts = [start for start, _ in merged]
         self._ends = [end for _, end in merged]
 
@@ -132,11 +154,80 @@ class _Overlaps:
         )
 
 
+def wordless_speech(
+    reference: ReferenceTranscript,
+    speech: Sequence[Speech],
+    least_ms: int,
+    word_cap_ms: int,
+) -> list[tuple[int, int]]:
+    """Where the diarization hears speech and the transcript has no word.
+
+    The ranges of `speech` minus the times of all words of the segment, each
+    stretch from `least_ms` on, in order. A word counts as at most
+    `word_cap_ms` long: Whisper stretches the word before skipped speech over
+    the gap. A stretch always lies in one pause between two words so counted,
+    also where that pause separates two passages.
+    """
+    words = _merged(
+        (word.start_ms, min(word.end_ms, word.start_ms + word_cap_ms))
+        for word in reference.words
+        if word.start_ms is not None
+        and word.end_ms is not None
+        and word.end_ms > word.start_ms
+    )
+    ends = [end for _, end in words]
+    spots = []
+    for heard in speech:
+        cursor = heard.start_ms
+        position = bisect.bisect_right(ends, cursor)  # the first word ending later
+        while position < len(words) and words[position][0] < heard.end_ms:
+            start, end = words[position]
+            if start - cursor >= least_ms:
+                spots.append((cursor, start))
+            cursor = max(cursor, end)
+            position += 1
+        if heard.end_ms - cursor >= least_ms:
+            spots.append((cursor, heard.end_ms))
+    return spots
+
+
+def _by_passage(
+    passages: Sequence[Passage], spots: Iterable[tuple[int, int]]
+) -> dict[int, list[tuple[int, int]]]:
+    """Per passage index the spots it stands for.
+
+    A spot belongs to every passage whose span it touches. A spot between two
+    passages belongs to both, the one before and the one after: the speech
+    missing there may be the end of the one or the start of the other.
+    Passages without times take none.
+    """
+    spans = sorted(
+        (start, max(start, end), passage.index)
+        for passage in passages
+        for start, end in (_span(passage),)
+        if start is not None and end is not None
+    )
+    starts = [start for start, _, _ in spans]
+    # the latest end up to each passage: spans may reach past the next start
+    reach = list(itertools.accumulate((end for _, end, _ in spans), max))
+    found: dict[int, list[tuple[int, int]]] = {}
+    for spot in spots:
+        last = bisect.bisect_left(starts, spot[1])  # passages starting before its end
+        first = bisect.bisect_right(reach, spot[0])
+        touched = [n for n in range(first, last) if spans[n][1] > spot[0]]
+        around = [n for n in (last - 1, last) if 0 <= n < len(spans)]
+        for n in touched or around:
+            found.setdefault(spans[n][2], []).append(spot)
+    return found
+
+
 @dataclass(frozen=True)
 class _Rater:
     limits: UncertaintyThresholds
     timed: bool  # the backend can deliver times
     overlaps: _Overlaps | None  # None: no diarization
+    # spots of speech without words by passage; None: no speech ranges
+    wordless: dict[int, list[tuple[int, int]]] | None
     hints: dict[int, tuple[Hint, ...]] | None  # by passage; None: no usable hints
 
     def rate(self, passage: Passage) -> PassageRating:
@@ -148,6 +239,7 @@ class _Rater:
             ("segment_signals", lambda: self._signals(passage)),
             ("word_times", lambda: self._timing(passage, span)),
             ("speaker", lambda: self._speaker(passage, span)),
+            ("speech", lambda: self._speech(passage)),
             ("hints", lambda: self._hints(passage)),
         )
         for family, check in checks:
@@ -273,6 +365,38 @@ class _Rater:
             if shared >= limit:
                 reasons.append(Reason("crosstalk", "needs_review", shared, limit))
         return reasons
+
+    def _speech(self, passage: Passage) -> list[Reason] | None:
+        """Speech the diarization hears in or next to the passage, without a word.
+
+        The value is the longest such spot. Per spot the reason names the word
+        right after it, or the passage's last word for a spot behind it. A spot
+        may start inside a long word, past the length the word counts with.
+        """
+        if self.wordless is None:
+            return None
+        spots = self.wordless.get(passage.index)
+        if not spots:
+            return []
+        timed = [
+            (word.start_ms, n)
+            for n, word in enumerate(passage.words)
+            if word.start_ms is not None
+        ]
+        words = set()
+        for _, end in spots:
+            after = [n for start, n in timed if start >= end]
+            if after or timed:
+                words.add(after[0] if after else timed[-1][1])
+        return [
+            Reason(
+                "wordless_speech",
+                "needs_review",
+                max(end - start for start, end in spots),
+                self.limits.wordless_speech_ms,
+                tuple(sorted(words)),
+            )
+        ]
 
     def _hints(self, passage: Passage) -> list[Reason] | None:
         if self.hints is None:

@@ -197,6 +197,7 @@ _SEGMENT_KINDS: tuple[tuple[str, StepState], ...] = (
     ("other knowledge or language", "stale"),
     ("rating outdated", "stale"),
     ("cut outdated", "stale"),
+    ("speech ranges missing", "stale"),
     ("missing", "partial"),
     ("no speaker labels", "partial"),
 )
@@ -211,8 +212,9 @@ def _transcribe(files: _Files) -> _Found:
     `process` always diarizes and rates, so a segment without either is
     not done. A transcript that `transcribe` would not reuse with the stored
     snapshot, its keywords and the configured language, a rating of
-    another transcript version, or passages cut with another
-    `diarization.min_turn_ms` (TOOL-96) are stale; `process` cuts them again
+    another transcript version, passages cut with another
+    `diarization.min_turn_ms` (TOOL-96) or a diarization without speech
+    ranges (TOOL-116) are stale; `process` cuts them again and adds the ranges
     without the model. Whether the backend takes keywords
     comes from the stored result; a change of model is the preflight's check.
     """
@@ -267,6 +269,8 @@ def _transcribe(files: _Files) -> _Found:
             found["no speaker labels"].append(index)
         elif reference.diarization.min_turn_ms != files.config.diarization_min_turn_ms:
             found["cut outdated"].append(index)
+        elif reference.diarization.speech is None:
+            found["speech ranges missing"].append(index)
     detail = "; ".join(
         [f"{transcribed} of {len(segments)} segment(s) transcribed"]
         + [

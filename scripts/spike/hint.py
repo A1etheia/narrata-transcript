@@ -3,6 +3,8 @@
     hint.py <group>/<ordinal> [--variant norm] [--seeds 3] [--clip ...]
     hint.py <group>/<ordinal> --sample N [--clip ...]
     hint.py <group>/<ordinal> --sampled
+    hint.py <group>/<ordinal> --sample N --capped [--clip ...]
+    hint.py <group>/<ordinal> --sampled --capped
 
 Reads the stored runs of `asr.py`, the session's diarization of segment 1 and
 the hand references under `review/calibration/`. Every run gets its passages cut
@@ -14,9 +16,17 @@ the spots and which `confident` passages the hint would flag; per clip it
 counts the omissions at a pause `gap` names, in a passage `sparse` names and in
 a spot.
 
+Since TOOL-116 the rating has the hint as its reason `wordless_speech`. The
+spike keeps its base: every run is rated without the diarization's speech
+ranges, as in TOOL-107, and once more with them. The tables get a row for the
+rating's own spots, and a control sets them against the spots of the setting
+the rule implements: from 2 s on, with the word length capped.
+
 `--sample` draws spots of seed 1 outside the clips and writes their time
 windows to `review/calibration/hint-sample.txt` of the session, unless the file
-exists. `--sampled` counts what was typed there. Nothing else is written.
+exists. `--sampled` counts what was typed there. With `--capped` both work on
+the spots that only appear with the word length capped, in
+`hint-sample-capped.txt` (TOOL-116). Nothing else is written.
 
 Privacy (TOOL-66): the console gets counts, shares and times only, no text, no
 token, no names and no speaker labels.
@@ -24,6 +34,7 @@ token, no names and no speaker labels.
 
 import argparse
 import bisect
+import dataclasses
 import itertools
 import math
 import random
@@ -44,7 +55,12 @@ from denoise import SEGMENT, HandClip, SpikeError, _pct
 from omissions import BRIDGE_WORDS_MS, LONG_SILENT_MS, MAX_WORD_MS, Ranges
 
 from transcript import calibration, diarization, uncertainty
-from transcript.config import DEFAULT_CONFIG, Config, load_config
+from transcript.config import (
+    DEFAULT_CONFIG,
+    Config,
+    UncertaintyThresholds,
+    load_config,
+)
 from transcript.hints import stored_hints
 from transcript.jsonfile import DataFileError
 from transcript.reference import ReferenceTranscript
@@ -57,6 +73,9 @@ BRIDGES_MS = (500, 1_000, 2_000)  # a pause between words up to this is no spot
 SAMPLE_MARGIN_MS = 3_000  # audio around a sampled spot
 SAMPLE_SEED = 107
 SAMPLE_FILE = "hint-sample.txt"
+# TOOL-116: spots that only appear with the word length capped
+CAPPED_SAMPLE_SEED = 116
+CAPPED_SAMPLE_FILE = "hint-sample-capped.txt"
 MISSING_WORDS = 2  # typed words the run lacks before a spot counts as lost speech
 NO_SPEECH = "keine sprache"
 
@@ -75,9 +94,12 @@ class Setting:
     least_ms: int
     bridge_ms: int
     cap_ms: float = math.inf  # a word counts as at most this long
+    label: str = ""  # set for the row that is no variation of the spike's spots
 
     @property
     def name(self) -> str:
+        if self.label:
+            return self.label
         cap = "" if self.cap_ms == math.inf else ", Wortlänge gekappt"
         return (
             f"ab {asr._decimal(self.least_ms / 1000)} s, Brücke "
@@ -86,10 +108,17 @@ class Setting:
 
 
 RULE = Setting(LONG_SILENT_MS, BRIDGE_WORDS_MS)  # what the go rule is measured at
+CAPPED = Setting(RULE.least_ms, RULE.bridge_ms, cap_ms=MAX_WORD_MS)
 SETTINGS = (
     *(Setting(least, bridge) for least in LEAST_MS for bridge in BRIDGES_MS),
-    Setting(RULE.least_ms, RULE.bridge_ms, cap_ms=MAX_WORD_MS),
+    CAPPED,
 )
+# the spots and the newly flagged passages of the rating itself (TOOL-116); its
+# least length and word cap are `wordless_speech_ms` and `wordless_word_cap_ms`
+# of the configuration, and it has no bridge
+PRODUCTION = Setting(0, 0, label="Umsetzung, Grund `wordless_speech`")
+IMPLEMENTED = CAPPED  # the setting the rating's rule is to match at its defaults
+ROWS = (*SETTINGS, PRODUCTION)
 
 
 # --- one run ------------------------------------------------------------------------
@@ -110,6 +139,10 @@ class Rated:
     sparse: Ranges  # the passages `sparse` names
     total_ms: int  # the time of all passages
     flagged: float  # the share of it in passages not rated `confident`
+    # what the rating does with the diarization's speech ranges (TOOL-116)
+    spots: Ranges  # where its rule finds speech without words
+    reasoned: int  # passages with the reason `wordless_speech`
+    fresh: tuple[tuple[int, int], ...]  # the passages only that reason flags
 
     def passages(self, spot: tuple[int, int]) -> tuple[list[int], bool]:
         """The passages a spot touches, else the one before and the one after.
@@ -155,7 +188,31 @@ def rated(
         stored, turns, config.diarization_min_turn_ms
     )
     limits = config.review_uncertainty
-    ratings = uncertainty.assess(reference, None, limits)
+    heard = reference.diarization
+    if heard is None or heard.speech is None:
+        raise SpikeError(f"{label}: the diarization has no speech ranges")
+    # the base of TOOL-107: the same passages, rated without the speech ranges
+    base = dataclasses.replace(
+        reference, diarization=dataclasses.replace(heard, speech=None)
+    )
+    ratings = uncertainty.assess(base, None, limits)
+    hinted = uncertainty.assess(reference, None, limits)
+    fresh: list[tuple[int, int]] = []
+    reasoned = 0
+    for passage, before, after in zip(reference.passages, ratings, hinted, strict=True):
+        others = tuple(r for r in after.reasons if r.rule != "wordless_speech")
+        if others != before.reasons:
+            raise SpikeError(f"{label}: the speech ranges change another reason")
+        reasoned += len(after.reasons) - len(others)
+        if before.level == "confident" and after.level != "confident":
+            start, end = uncertainty._span(passage)
+            fresh.append((start, max(start, end)))
+    found = uncertainty.wordless_speech(
+        reference,
+        heard.speech,
+        limits.wordless_speech_ms,
+        limits.wordless_word_cap_ms,
+    )
     gaps: list[tuple[int, int]] = []
     sparse: list[tuple[int, int]] = []
     for passage, rating in zip(reference.passages, ratings, strict=True):
@@ -181,6 +238,11 @@ def rated(
         sparse=Ranges.union(sparse),
         total_ms=total_ms,
         flagged=flagged,
+        spots=Ranges(
+            tuple(start for start, _ in found), tuple(end for _, end in found)
+        ),
+        reasoned=reasoned,
+        fresh=tuple(sorted(fresh)),
     )
 
 
@@ -225,15 +287,31 @@ def cost(one: Rated, found: Ranges) -> Cost:
         where, new = place(one, spot)
         places[where] += 1
         fresh.update(new)
-    spans = [(one.starts[n], one.ends[n]) for n in sorted(fresh)]
+    return _cost(
+        one, found, places, [(one.starts[n], one.ends[n]) for n in sorted(fresh)]
+    )
+
+
+def produced(one: Rated) -> Cost:
+    """What the rating's own reason adds: its spots and the passages it flags."""
+    places = Counter(place(one, spot)[0] for spot in one.spots.spans())
+    return _cost(one, one.spots, places, one.fresh)
+
+
+def _cost(
+    one: Rated,
+    found: Ranges,
+    places: Mapping[str, int],
+    fresh: Sequence[tuple[int, int]],
+) -> Cost:
     return Cost(
         spots=len(found.starts),
         spot_ms=found.total,
         places=places,
-        fresh=Ranges.union(spans),
+        fresh=Ranges.union(fresh),
         passages=len(fresh),
         flagged=one.flagged,
-        added=sum(end - start for start, end in spans) / (one.total_ms or 1),
+        added=sum(end - start for start, end in fresh) / (one.total_ms or 1),
     )
 
 
@@ -287,7 +365,7 @@ def print_segment(
     rule = "| --- |" + " --- |" * (head.count("|") + 1)
     print(f"| Stellen | {head} |")
     print(rule)
-    for setting in SETTINGS:
+    for setting in ROWS:
         print(f"| {setting.name} | {_cost_cells(list(costs[setting].values()))} |")
     print()
     print(f"Je Lauf, Stellen {RULE.name}:")
@@ -296,6 +374,43 @@ def print_segment(
     print(rule)
     for one in runs:
         print(f"| {one.label} | {_cost_cells([costs[RULE][one]])} |")
+    print()
+
+
+def print_control(
+    runs: Sequence[Rated],
+    found: Mapping[Rated, Ranges],  # the spots of the setting the rule implements
+    costs: Mapping[Setting, Mapping[Rated, Cost]],
+    limits: UncertaintyThresholds,
+) -> None:
+    """The rating's reason against what the spike computes for `IMPLEMENTED`."""
+    print("## Kontrolle: Umsetzung gegen den Spike")
+    print()
+    print(
+        f"Spike: Stellen {IMPLEMENTED.name}, Passagen nach `Rated.passages`. "
+        "Umsetzung: Grund `wordless_speech` mit `wordless_speech_ms` "
+        f"{limits.wordless_speech_ms} und `wordless_word_cap_ms` "
+        f"{limits.wordless_word_cap_ms}, ohne Brücke. Je Zelle Spike / Umsetzung."
+    )
+    print()
+    print(
+        "| Lauf | Stellen | Zeit in den Stellen (min) | dieselben Stellen | Passagen "
+        "mit dem Grund | neu markierte Passagen | dieselben Passagen | Zuwachs "
+        "(Punkte) |"
+    )
+    print("| --- |" + " --- |" * 7)
+    for one in runs:
+        spike, own = costs[IMPLEMENTED][one], costs[PRODUCTION][one]
+        assigned = {n for spot in found[one].spans() for n in one.passages(spot)[0]}
+        print(
+            f"| {one.label} | {spike.spots} / {own.spots} | "
+            f"{asr._decimal(spike.spot_ms / 60_000)} / "
+            f"{asr._decimal(own.spot_ms / 60_000)} | "
+            f"{omissions._yes(found[one] == one.spots)} | "
+            f"{len(assigned)} / {one.reasoned} | {spike.passages} / {own.passages} | "
+            f"{omissions._yes(spike.fresh == own.fresh)} | "
+            f"{seeds._points(spike.added)} / {seeds._points(own.added)} |"
+        )
     print()
 
 
@@ -400,7 +515,7 @@ def print_rule(
         "Referenzwörter in Stellen |"
     )
     print("| --- |" + " --- |" * 8)
-    for setting in SETTINGS:
+    for setting in ROWS:
         own = [list(found[clip.name][setting].values()) for clip in clips]
         rating = _total(own, lambda s: s.rating)
         more = _total(own, lambda s: s.more)
@@ -427,7 +542,23 @@ class Entry:
     text: str
 
 
-def draw(found: Ranges, clips: Sequence[HandClip], count: int) -> list[tuple[int, int]]:
+def only_capped(one: Rated, speech: Ranges) -> Ranges:
+    """The spots that only appear with the word length capped.
+
+    A capped spot that overlaps a spot of the go rule is that spot grown into
+    the word before it, and the first sample has already heard those.
+    """
+    known = found_spots(one, speech, RULE)
+    return Ranges.union(
+        spot
+        for spot in found_spots(one, speech, CAPPED).spans()
+        if not seeds._touches(spot, known)
+    )
+
+
+def draw(
+    found: Ranges, clips: Sequence[HandClip], count: int, seed: int = SAMPLE_SEED
+) -> list[tuple[int, int]]:
     """`count` spots that touch no clip, at random with a fixed seed, by time."""
     free = [
         spot
@@ -436,14 +567,18 @@ def draw(found: Ranges, clips: Sequence[HandClip], count: int) -> list[tuple[int
     ]
     if len(free) < count:
         raise SpikeError(f"only {len(free)} spots outside the clips")
-    return sorted(random.Random(SAMPLE_SEED).sample(free, count))
+    print(f"{len(found.starts)} Stellen, davon {len(free)} außerhalb der Referenzen.")
+    print()
+    return sorted(random.Random(seed).sample(free, count))
 
 
-def write_sample(path: Path, label: str, drawn: Sequence[tuple[int, int]]) -> None:
+def write_sample(
+    path: Path, title: str, label: str, drawn: Sequence[tuple[int, int]]
+) -> None:
     if path.exists():
         raise SpikeError(f"{path.name} exists and is never replaced")
     lines = [
-        f"# Stichprobe TOOL-107, Stellen aus {label}.",
+        f"# Stichprobe {title}, Stellen aus {label}.",
         "# Unter jede Zeile mit [Nummer] tippen, was im Zeitfenster gesagt wird,",
         '# oder "keine Sprache". Die Kopfzeilen bitte nicht ändern.',
         "",
@@ -492,7 +627,7 @@ LOST, SILENT, HEARD, OPEN = (
 )
 
 
-def print_sampled(one: Rated, entries: Sequence[Entry]) -> None:
+def print_sampled(one: Rated, entries: Sequence[Entry], what: str = "Stellen") -> None:
     rows: dict[str, Counter[str]] = {name: Counter() for name in (*PLACES, "gesamt")}
     for entry in entries:
         where, _ = place(one, entry.spot)
@@ -516,7 +651,7 @@ def print_sampled(one: Rated, entries: Sequence[Entry]) -> None:
             rows[name].update(
                 {kind: 1, "spots": 1, "typed": len(typed), "lacking": lacking}
             )
-    print(f"## Hörstichprobe, Stellen aus {one.label}")
+    print(f"## Hörstichprobe, {what} aus {one.label}")
     print()
     print(
         f"| Stelle liegt | Stellen | {LOST} | {SILENT} | {HEARD} | {OPEN} | "
@@ -583,7 +718,10 @@ def measure(
         setting: {one: cost(one, own[one]) for one in runs}
         for setting, own in found.items()
     }
+    found[PRODUCTION] = {one: one.spots for one in runs}
+    costs[PRODUCTION] = {one: produced(one) for one in runs}
     print_segment(runs, costs, _stored_share(paths, name, config))
+    print_control(runs, found[IMPLEMENTED], costs, config.review_uncertainty)
     per_clip: dict[str, dict[Setting, dict[Rated, Shown]]] = {}
     for clip in clips:
         hand = calibration.read_hand_reference(
@@ -631,19 +769,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--sampled", action="store_true", help="count what was typed for the sample"
     )
+    parser.add_argument(
+        "--capped",
+        action="store_true",
+        help="with --sample or --sampled: the spots that only appear with the word "
+        f"length capped, in {CAPPED_SAMPLE_FILE} (TOOL-116)",
+    )
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
         paths = config.session_paths(SessionKey.parse(args.session))
         clips = args.clip or denoise.CLIPS
-        sample = paths.review_dir / "calibration" / SAMPLE_FILE
+        if args.capped and args.sample is None and not args.sampled:
+            raise SpikeError("--capped goes with --sample or --sampled")
+        sample = (
+            paths.review_dir
+            / "calibration"
+            / (CAPPED_SAMPLE_FILE if args.capped else SAMPLE_FILE)
+        )
         if args.sample is not None or args.sampled:
             runs, speech = load(paths, args.variant, 1, config)
+            one = runs[0]
             if args.sampled:
-                print_sampled(runs[0], read_sample(sample))
+                kind = (
+                    "Stellen nur mit gekappter Wortlänge" if args.capped else "Stellen"
+                )
+                print_sampled(one, read_sample(sample), kind)
+            elif args.capped:
+                drawn = draw(
+                    only_capped(one, speech), clips, args.sample, CAPPED_SAMPLE_SEED
+                )
+                write_sample(
+                    sample, "TOOL-116, nur mit gekappter Wortlänge", one.label, drawn
+                )
             else:
-                drawn = draw(found_spots(runs[0], speech, RULE), clips, args.sample)
-                write_sample(sample, runs[0].label, drawn)
+                drawn = draw(found_spots(one, speech, RULE), clips, args.sample)
+                write_sample(sample, "TOOL-107", one.label, drawn)
         else:
             measure(paths, args.variant, args.seeds, clips, config)
     except (SpikeError, ValueError, OSError, DataFileError) as error:

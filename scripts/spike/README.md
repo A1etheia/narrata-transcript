@@ -420,7 +420,7 @@ Misst, was ein Hinweis „Sprache ohne Wörter“ über das hinaus zeigt, was di
 
 ## Datenschutz
 
-Die Konsole bekommt Zähler, Anteile und Zeiten, nie Text, Tokens, Namen oder Sprecher-Labels. `--sample` schreibt als einzige Datei `review/calibration/hint-sample.txt` der Sitzung: Zeitfenster und leere Zeilen zum Abtippen. Eine vorhandene Datei wird nie ersetzt. Die Datei bleibt unter `work/`; ihre Zeitfenster und ihr Text gehören nicht in einen Bericht.
+Die Konsole bekommt Zähler, Anteile und Zeiten, nie Text, Tokens, Namen oder Sprecher-Labels. `--sample` schreibt als einzige Datei `review/calibration/hint-sample.txt` der Sitzung (mit `--capped`: `hint-sample-capped.txt`): Zeitfenster und leere Zeilen zum Abtippen. Eine vorhandene Datei wird nie ersetzt. Die Datei bleibt unter `work/`; ihre Zeitfenster und ihr Text gehören nicht in einen Bericht.
 
 ## Ablauf
 
@@ -428,6 +428,8 @@ Die Konsole bekommt Zähler, Anteile und Zeiten, nie Text, Tokens, Namen oder Sp
 .venv/bin/python scripts/spike/hint.py $S [--variant norm] [--seeds 3] [--clip NAME=DATEI@H:MM:SS-H:MM:SS]… [--config PATH]
 .venv/bin/python scripts/spike/hint.py $S --sample 10 [--clip …]
 .venv/bin/python scripts/spike/hint.py $S --sampled
+.venv/bin/python scripts/spike/hint.py $S --sample 10 --capped [--clip …]
+.venv/bin/python scripts/spike/hint.py $S --sampled --capped
 ```
 
 - **Voraussetzung:** Die Wurzeln der Variante sind transkribiert, Segment 1 der Sitzung ist diarisiert. Ohne Modell und ohne GPU, wenige Sekunden.
@@ -438,7 +440,12 @@ Die Konsole bekommt Zähler, Anteile und Zeiten, nie Text, Tokens, Namen oder Sp
 - **Neu markierte Passagen:** die `confident`-Passagen, die eine Stelle berührt, oder, wenn sie keine berührt, die davor und die danach. „Zuwachs“ ist ihre Zeit an der Zeit aller Passagen, in Punkten.
 - **Je Referenz und Lauf:** Auslassungen mit Wortzeit an einer `gap`-Pause, in einer `sparse`-Passage, in einer Stelle und in einer neu markierten Passage; die längste Folge ausgelassener Wörter und ihr Teil in einer Stelle; die Referenzwörter in den Stellen und wie viele davon fehlen. Wortzeit wie in `omissions.py`, Median über die Läufe der Variante.
 - **Zuletzt** je Einstellung die Summe über die Referenzen des Aufrufs, je Referenz das Mittel der Läufe. Die Go-Regel zählt über beide Sitzungen; die Summen der beiden Aufrufe werden addiert.
+- **Umsetzung (TOOL-116):** Seit die Bewertung den Hinweis als Grund `wordless_speech` führt, bewertet `hint.py` jeden Lauf zweimal. Bericht: [`docs/spikes/TOOL-116-hinweis-in-der-bewertung.md`](../../docs/spikes/TOOL-116-hinweis-in-der-bewertung.md).
+  - *Basis:* ohne die Sprachbereiche der Diarisierung, wie in TOOL-107. Daraus stammen „markierte Zeit heute“, `gap`, `sparse` und alle Zeilen der Variation.
+  - *Zeile „Umsetzung“:* die Stellen aus `uncertainty.wordless_speech` mit `wordless_speech_ms` und `wordless_word_cap_ms` aus `--config` und die Passagen, die erst mit dem Grund nicht mehr `confident` sind.
+  - *Kontrolle je Lauf:* Stellen und neu markierte Passagen der Umsetzung gegen die der Einstellung „ab 2 s, Brücke 1 s, Wortlänge gekappt“, als Zeitbereiche verglichen, dazu die Zahl der Passagen mit dem Grund und der Zuwachs. Ändern die Sprachbereiche einen anderen Grund, bricht das Skript ab.
 - **`--sample N`** zieht mit festem Zufallswert N Stellen (2 s, 1 s Brücke) aus Seed 1, die kein Fenster aus `--clip` berühren, und schreibt je Stelle ein Zeitfenster mit 3 s Rand.
+- **`--capped`** (TOOL-116) stellt beide Aufrufe auf die Stellen um, die erst mit gekappter Wortlänge entstehen: Stellen ab 2 s mit 1 s Brücke und auf 1 s gekappter Wortlänge, die keine Stelle der Go-Regel überschneiden. Eine gekappte Stelle, die eine Stelle der Go-Regel überschneidet, ist dieselbe Stelle, nur in das Wort davor verlängert, und in der ersten Stichprobe schon gehört. Die Datei heißt `hint-sample-capped.txt`, der Zufallswert ist ein eigener; `hint-sample.txt` bleibt unberührt.
 - **`--sampled`** zählt aus, was getippt wurde: „Sprache fehlt“, wenn gegen die Wörter des Laufs im Fenster mindestens 2 getippte Wörter ausgelassen sind; „keine Sprache“, wenn das so vermerkt ist; sonst „Sprache vom Lauf erkannt“.
 
 # Spielleitungs-Messung (TOOL-106)

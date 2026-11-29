@@ -126,7 +126,10 @@ class DocumentTest(_ExportCase):
         self.assertEqual((pipeline["backend"], pipeline["model"]), ("fake", "fake"))
         self.assertEqual(pipeline["knowledge_snapshot_id"], "snapshot")
         self.assertRegex(pipeline["config_hash"], r"^[0-9a-f]{16}$")
-        self.assertEqual(pipeline["thresholds"]["uncertainty"][0]["segments"], (1,))
+        (thresholds,) = pipeline["thresholds"]["uncertainty"]
+        self.assertEqual(thresholds["segments"], (1,))
+        # an open object in the schema: a new threshold needs no contract change
+        self.assertIn("wordless_speech_ms", json.dumps(thresholds))
 
     def test_stats_is_the_report_unchanged(self) -> None:
         stored, report = self.reported()

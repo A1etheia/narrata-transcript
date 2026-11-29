@@ -4,11 +4,11 @@ import io
 
 from test_candidates import ONLY_FIRST, _SessionCase
 from test_decisions import MOMENT, NONE
-from test_uncertainty import hint, passage, transcript, words
+from test_uncertainty import diarized, hint, late, passage, transcript, words
 
 from transcript.candidates import SessionCandidates, collect, session_candidates
 from transcript.decisions import ReviewStatus, SessionDecisions, decide
-from transcript.reference import Processing
+from transcript.reference import Processing, Speech
 from transcript.review_sheet import (
     SHEET_COLUMNS,
     ReviewSheet,
@@ -131,6 +131,18 @@ class ReviewSheetTest(_SheetCase):
         self.assertRegex(row["start"], r"^\d{2}:\d{2}:\d{2}\.\d{3}$")
         self.assertRegex(row["segment_start"], r"^\d{2}:\d{2}:\d{2}\.\d{3}$")
         self.assertEqual(row["speaker"], "SPEAKER_00")
+
+    def test_wordless_speech_shows_its_length_and_threshold(self) -> None:
+        heard = diarized(speech=(Speech(0, 3650),))
+        found = (*words(0.9, 0.9), late(3400, 2))
+        self.rated(transcript(passage(found), diarization=heard))
+
+        (row,) = parsed(review_sheet(session_candidates(self.paths, ONLY_FIRST), NONE))
+
+        self.assertEqual(
+            row["reasons"], "gap 2850/2500; sparse 0.822/1; wordless_speech 2850/2000"
+        )
+        self.assertEqual(row["missing"], "")
 
 
 class RenderTest(_SheetCase):
