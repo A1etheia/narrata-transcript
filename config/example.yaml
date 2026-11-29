@@ -119,6 +119,9 @@ review:
     # Sprache ohne Wörter: Mindestdauer in ms, ab der eine Stelle zählt, an der die
     # Diarisierung jemanden hört und das Transkript kein Wort hat (TOOL-116).
     wordless_speech_ms: 2000
+    # Für diese Regel zählt ein Wort höchstens so lang (ms): Whisper dehnt das Wort
+    # vor übersprungener Sprache über die Lücke und verdeckt sie sonst.
+    wordless_word_cap_ms: 1000
     # Stufe, auf die ein Hinweis similar die Passage hebt; confident heißt keine.
     similar_level: needs_review
     # Dasselbe für similar-Hinweise, die nur über den Klang gefunden wurden. Sie

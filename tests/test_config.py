@@ -401,6 +401,7 @@ class LoadConfigTest(unittest.TestCase):
             + "    avg_logprob: -2\n    similar_level: confident\n"
             + "    similar_archive_level: uncertain\n"
             + "    wordless_speech_ms: 1500\n"
+            + "    wordless_word_cap_ms: 800\n"
         )
 
         self.assertEqual(config.review_similar.min_ratio, 0.9)
@@ -414,6 +415,7 @@ class LoadConfigTest(unittest.TestCase):
         self.assertEqual(thresholds.similar_level, "confident")
         self.assertEqual(thresholds.similar_archive_level, "uncertain")
         self.assertEqual(thresholds.wordless_speech_ms, 1500)
+        self.assertEqual(thresholds.wordless_word_cap_ms, 800)
         self.assertEqual(thresholds.word_very_low, 0.2)
 
     def test_review_thresholds_are_validated(self) -> None:
@@ -443,6 +445,10 @@ class LoadConfigTest(unittest.TestCase):
             (
                 "review:\n  uncertainty:\n    wordless_speech_ms: 50",
                 "review.uncertainty.wordless_speech_ms",
+            ),
+            (
+                "review:\n  uncertainty:\n    wordless_word_cap_ms: 0",
+                "review.uncertainty.wordless_word_cap_ms",
             ),
             (
                 "review:\n  uncertainty:\n    similar_level: maybe",

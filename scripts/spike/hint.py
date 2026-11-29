@@ -19,7 +19,8 @@ a spot.
 Since TOOL-116 the rating has the hint as its reason `wordless_speech`. The
 spike keeps its base: every run is rated without the diarization's speech
 ranges, as in TOOL-107, and once more with them. The tables get a row for the
-rating's own spots, and a control sets them against the spots of the go rule.
+rating's own spots, and a control sets them against the spots of the setting
+the rule implements: from 2 s on, with the word length capped.
 
 `--sample` draws spots of seed 1 outside the clips and writes their time
 windows to `review/calibration/hint-sample.txt` of the session, unless the file
@@ -54,7 +55,12 @@ from denoise import SEGMENT, HandClip, SpikeError, _pct
 from omissions import BRIDGE_WORDS_MS, LONG_SILENT_MS, MAX_WORD_MS, Ranges
 
 from transcript import calibration, diarization, uncertainty
-from transcript.config import DEFAULT_CONFIG, Config, load_config
+from transcript.config import (
+    DEFAULT_CONFIG,
+    Config,
+    UncertaintyThresholds,
+    load_config,
+)
 from transcript.hints import stored_hints
 from transcript.jsonfile import DataFileError
 from transcript.reference import ReferenceTranscript
@@ -108,8 +114,10 @@ SETTINGS = (
     CAPPED,
 )
 # the spots and the newly flagged passages of the rating itself (TOOL-116); its
-# least length is `wordless_speech_ms` of the configuration, and it has no bridge
+# least length and word cap are `wordless_speech_ms` and `wordless_word_cap_ms`
+# of the configuration, and it has no bridge
 PRODUCTION = Setting(0, 0, label="Umsetzung, Grund `wordless_speech`")
+IMPLEMENTED = CAPPED  # the setting the rating's rule is to match at its defaults
 ROWS = (*SETTINGS, PRODUCTION)
 
 
@@ -200,7 +208,10 @@ def rated(
             start, end = uncertainty._span(passage)
             fresh.append((start, max(start, end)))
     found = uncertainty.wordless_speech(
-        reference, heard.speech, limits.wordless_speech_ms
+        reference,
+        heard.speech,
+        limits.wordless_speech_ms,
+        limits.wordless_word_cap_ms,
     )
     gaps: list[tuple[int, int]] = []
     sparse: list[tuple[int, int]] = []
@@ -368,17 +379,18 @@ def print_segment(
 
 def print_control(
     runs: Sequence[Rated],
-    found: Mapping[Rated, Ranges],  # the spots of the go rule
+    found: Mapping[Rated, Ranges],  # the spots of the setting the rule implements
     costs: Mapping[Setting, Mapping[Rated, Cost]],
-    least_ms: int,
+    limits: UncertaintyThresholds,
 ) -> None:
-    """The rating's reason against what the spike computes for the go rule."""
+    """The rating's reason against what the spike computes for `IMPLEMENTED`."""
     print("## Kontrolle: Umsetzung gegen den Spike")
     print()
     print(
-        f"Spike: Stellen {RULE.name}, Passagen nach `Rated.passages`. Umsetzung: "
-        f"Grund `wordless_speech` mit `wordless_speech_ms` {least_ms}, ohne Brücke. "
-        "Je Zelle Spike / Umsetzung."
+        f"Spike: Stellen {IMPLEMENTED.name}, Passagen nach `Rated.passages`. "
+        "Umsetzung: Grund `wordless_speech` mit `wordless_speech_ms` "
+        f"{limits.wordless_speech_ms} und `wordless_word_cap_ms` "
+        f"{limits.wordless_word_cap_ms}, ohne Brücke. Je Zelle Spike / Umsetzung."
     )
     print()
     print(
@@ -388,7 +400,7 @@ def print_control(
     )
     print("| --- |" + " --- |" * 7)
     for one in runs:
-        spike, own = costs[RULE][one], costs[PRODUCTION][one]
+        spike, own = costs[IMPLEMENTED][one], costs[PRODUCTION][one]
         assigned = {n for spot in found[one].spans() for n in one.passages(spot)[0]}
         print(
             f"| {one.label} | {spike.spots} / {own.spots} | "
@@ -709,9 +721,7 @@ def measure(
     found[PRODUCTION] = {one: one.spots for one in runs}
     costs[PRODUCTION] = {one: produced(one) for one in runs}
     print_segment(runs, costs, _stored_share(paths, name, config))
-    print_control(
-        runs, found[RULE], costs, config.review_uncertainty.wordless_speech_ms
-    )
+    print_control(runs, found[IMPLEMENTED], costs, config.review_uncertainty)
     per_clip: dict[str, dict[Setting, dict[Rated, Shown]]] = {}
     for clip in clips:
         hand = calibration.read_hand_reference(

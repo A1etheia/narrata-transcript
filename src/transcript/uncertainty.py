@@ -114,7 +114,10 @@ def assess(
         else _by_passage(
             reference.passages,
             wordless_speech(
-                reference, diarization.speech, thresholds.wordless_speech_ms
+                reference,
+                diarization.speech,
+                thresholds.wordless_speech_ms,
+                thresholds.wordless_word_cap_ms,
             ),
         ),
         hints=None if used is None else used.by_passage(),
@@ -152,16 +155,21 @@ class _Overlaps:
 
 
 def wordless_speech(
-    reference: ReferenceTranscript, speech: Sequence[Speech], least_ms: int
+    reference: ReferenceTranscript,
+    speech: Sequence[Speech],
+    least_ms: int,
+    word_cap_ms: int,
 ) -> list[tuple[int, int]]:
     """Where the diarization hears speech and the transcript has no word.
 
     The ranges of `speech` minus the times of all words of the segment, each
-    stretch from `least_ms` on, in order. A stretch always lies in one pause
-    between two words, also where that pause separates two passages.
+    stretch from `least_ms` on, in order. A word counts as at most
+    `word_cap_ms` long: Whisper stretches the word before skipped speech over
+    the gap. A stretch always lies in one pause between two words so counted,
+    also where that pause separates two passages.
     """
     words = _merged(
-        (word.start_ms, word.end_ms)
+        (word.start_ms, min(word.end_ms, word.start_ms + word_cap_ms))
         for word in reference.words
         if word.start_ms is not None
         and word.end_ms is not None
@@ -362,7 +370,8 @@ class _Rater:
         """Speech the diarization hears in or next to the passage, without a word.
 
         The value is the longest such spot. Per spot the reason names the word
-        right after it, or the passage's last word for a spot behind it.
+        right after it, or the passage's last word for a spot behind it. A spot
+        may start inside a long word, past the length the word counts with.
         """
         if self.wordless is None:
             return None

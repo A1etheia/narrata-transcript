@@ -581,6 +581,35 @@ class WordlessSpeechTest(unittest.TestCase):
             [(1850, 1850)],
         )
 
+    def test_a_word_stretched_over_the_gap_counts_as_at_most_the_cap(self) -> None:
+        stretched = Word("wort1", 300, 3400, 0.9, "SPEAKER_00")
+        reference = transcript(
+            passage((*words(0.9), stretched, late(3400, 2))),
+            diarization=diarized(speech=(Speech(0, 3650),)),
+        )
+
+        self.assertEqual(
+            wordless(rate(reference)),
+            [Reason("wordless_speech", "needs_review", 2100, 2000, (2,))],
+        )
+        for cap, values in ((1100, [2000]), (1101, []), (60000, [])):
+            with self.subTest(cap=cap):
+                limits = UncertaintyThresholds(wordless_word_cap_ms=cap)
+                found = wordless(rate(reference, limits=limits))
+                self.assertEqual([r.value for r in found], values)
+
+    def test_a_spot_behind_a_stretched_last_word_names_that_word(self) -> None:
+        stretched = Word("wort1", 300, 3400, 0.9, "SPEAKER_00")
+        reference = transcript(
+            passage((*words(0.9), stretched)),
+            diarization=diarized(speech=(Speech(0, 3400),)),
+        )
+
+        self.assertEqual(
+            wordless(rate(reference)),
+            [Reason("wordless_speech", "needs_review", 2100, 2000, (1,))],
+        )
+
     def test_a_pause_nobody_speaks_in_is_no_wordless_speech(self) -> None:
         found = (*words(0.9, 0.9, 0.9), late(3400))
         reference = transcript(
